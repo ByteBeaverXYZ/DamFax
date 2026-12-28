@@ -1,5 +1,6 @@
 mod ami;
 mod jobs;
+mod telemetry;
 
 use ami::{run_ami_listener, AmiConfig};
 use axum::{
@@ -24,6 +25,7 @@ use uuid::Uuid;
 struct AppState {
     api_token: String,
     caller_id: String,
+    gs_bin: String,
     spool_dir: PathBuf,
     outgoing_dir: PathBuf,
     jobs: JobStore,
@@ -31,6 +33,8 @@ struct AppState {
 
 #[tokio::main]
 async fn main() {
+    let _telemetry = telemetry::init_telemetry("damfax-server");
+
     let bind_addr = env::var("DAMFAX_BIND").unwrap_or_else(|_| "127.0.0.1:8090".into());
     let api_token = env::var("DAMFAX_API_TOKEN").unwrap_or_default();
     if api_token.is_empty() {
@@ -79,6 +83,7 @@ async fn main() {
     let state = Arc::new(AppState {
         api_token,
         caller_id,
+        gs_bin: env::var("DAMFAX_GS_BIN").unwrap_or_else(|_| "gs".into()),
         spool_dir,
         outgoing_dir,
         jobs,
@@ -89,7 +94,7 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(&bind_addr)
         .await
         .expect("failed to bind");
-    println!("damfax-server listening on http://{bind_addr}");
+    tracing::info!(bind = %bind_addr, "damfax-server listening");
     axum::serve(listener, app).await.unwrap();
 }
 
@@ -142,6 +147,7 @@ fn build_call_file(digits: &str, caller_id: &str, job_id: &str, tif_path: &PathB
     )
 }
 
+#[tracing::instrument(skip(state, headers, multipart))]
 async fn send_fax(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -195,7 +201,7 @@ async fn send_fax(
     fs::write(&pdf_path, &pdf)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    let gs_result = Command::new("gs")
+    let gs_result = Command::new(&state.gs_bin)
         .args([
             "-q",
             "-dNOPAUSE",
@@ -257,6 +263,7 @@ async fn send_fax(
         ));
     }
 
+    tracing::info!(job_id = %job_id, "fax queued");
     Ok(Json(job))
 }
 
@@ -281,6 +288,7 @@ async fn get_fax_status(
     }
 }
 
+#[tracing::instrument(skip(state, headers))]
 async fn cancel_fax(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -320,6 +328,7 @@ async fn cancel_fax(
         .await
         .ok_or((StatusCode::NOT_FOUND, "Fax job not found".into()))?;
 
+    tracing::info!(job_id = %id, "queued fax cancelled");
     Ok(Json(updated))
 }
 
@@ -406,6 +415,7 @@ mod tests {
         Arc::new(AppState {
             api_token: "test-secret-token".into(),
             caller_id: "\"DamFax Office\" <5550100>".into(),
+            gs_bin: "gs".into(),
             spool_dir: std::env::temp_dir().join("damfax-test-spool"),
             outgoing_dir: std::env::temp_dir().join("damfax-test-outgoing"),
             jobs: JobManager::new(None),
@@ -658,5 +668,230 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn mocked_send_fax_pipeline_converts_deletes_pdf_and_writes_call_file() {
+        let base = std::env::temp_dir().join(format!("damfax-mock-pipe-{}", Uuid::new_v4()));
+        let spool = base.join("spool");
+        let outgoing = base.join("outgoing");
+        let history = base.join("history.json");
+        fs::create_dir_all(&spool).unwrap();
+        fs::create_dir_all(&outgoing).unwrap();
+
+        // Create a tiny mock `gs` script that parses -sOutputFile=... and writes a fake TIFF
+        let mock_gs = base.join("mock_gs.sh");
+        fs::write(
+            &mock_gs,
+            "#!/bin/sh\n\
+             for arg in \"$@\"; do\n\
+               case \"$arg\" in\n\
+                 -sOutputFile=*) out=\"${arg#-sOutputFile=}\" ;;\n\
+               esac\n\
+             done\n\
+             printf 'II*\\0' > \"$out\"\n\
+             exit 0\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&mock_gs, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let state = Arc::new(AppState {
+            api_token: "test-secret-token".into(),
+            caller_id: "\"DamFax Office\" <5550100>".into(),
+            gs_bin: mock_gs.to_string_lossy().to_string(),
+            spool_dir: spool.clone(),
+            outgoing_dir: outgoing.clone(),
+            jobs: JobManager::new(Some(history.clone())),
+        });
+
+        let boundary = "----damfaxmock";
+        let body = multipart_body(
+            boundary,
+            Some("(905) 555-1234"),
+            Some(("referral.pdf", b"%PDF-1.7 fake pdf content")),
+        );
+
+        let app = build_router(state.clone(), 25);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/fax")
+                    .header("authorization", "Bearer test-secret-token")
+                    .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let job: FaxJob = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(job.status, JobState::Queued);
+        assert_eq!(job.number, "9055551234");
+
+        // PDF must be deleted immediately; TIFF and .call file must exist
+        assert!(!spool.join(format!("{}.pdf", job.id)).exists());
+        assert!(spool.join(format!("{}.tif", job.id)).exists());
+        let call_file = fs::read_to_string(outgoing.join(format!("{}.call", job.id))).unwrap();
+        assert!(call_file.contains(&format!("Setvar: FAX_JOB_ID={}", job.id)));
+        assert!(history.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn mocked_ami_and_live_websocket_end_to_end() {
+        use futures_util::StreamExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        // 1. Start a mock Asterisk AMI TCP server
+        let ami_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ami_addr = ami_listener.local_addr().unwrap();
+
+        let (ami_trigger_tx, mut ami_trigger_rx) = tokio::sync::mpsc::channel::<String>(4);
+        tokio::spawn(async move {
+            let (stream, _) = ami_listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            writer
+                .write_all(b"Asterisk Call Manager/6.0.0\r\n")
+                .await
+                .unwrap();
+
+            // Consume Login block
+            let mut lines = BufReader::new(reader).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            writer
+                .write_all(b"Response: Success\r\nMessage: Authentication accepted\r\n\r\n")
+                .await
+                .unwrap();
+
+            // Wait for job_id trigger from the test, then emit VarSet -> FAXStatus
+            if let Some(job_id) = ami_trigger_rx.recv().await {
+                let varset = format!(
+                    "Event: VarSet\r\nVariable: FAX_JOB_ID\r\nValue: {job_id}\r\nUniqueid: 1700.99\r\nChannel: Local/9055551234@from-internal-01;1\r\n\r\n"
+                );
+                writer.write_all(varset.as_bytes()).await.unwrap();
+
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+                let fax_ok = "Event: FAXStatus\r\nUniqueid: 1700.99\r\nStatus: SUCCESS\r\nPages: 4\r\n\r\n";
+                writer.write_all(fax_ok.as_bytes()).await.unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        });
+
+        // 2. Start real Axum HTTP + WS server and AMI listener
+        let state = test_state();
+        let ami_cfg = AmiConfig {
+            addr: ami_addr.to_string(),
+            username: "damfax".into(),
+            secret: "ami-secret".into(),
+        };
+        tokio::spawn(run_ami_listener(ami_cfg, state.jobs.clone()));
+
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let app = build_router(state.clone(), 25);
+        tokio::spawn(async move {
+            axum::serve(http_listener, app).await.unwrap();
+        });
+
+        // 3. Connect real WebSocket client
+        let ws_url = format!("ws://{http_addr}/ws?token=test-secret-token");
+        let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+
+        // Initial empty snapshot
+        let msg = ws_stream.next().await.unwrap().unwrap();
+        let snap: HistorySnapshot = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+        assert_eq!(snap.pending_count, 0);
+
+        // 4. Insert a queued job with a real temp .tif file
+        let tif_path = std::env::temp_dir().join(format!("damfax-e2e-{}.tif", Uuid::new_v4()));
+        fs::write(&tif_path, b"fake tiff").unwrap();
+        state
+            .jobs
+            .insert(FaxJob {
+                id: "e2e-job-1".into(),
+                number: "9055551234".into(),
+                created_at: now_iso8601(),
+                status: JobState::Queued,
+                detail: "Queued fax to 9055551234".into(),
+                pages: None,
+                tif_path: tif_path.clone(),
+            })
+            .await;
+
+        let msg = ws_stream.next().await.unwrap().unwrap();
+        let snap: HistorySnapshot = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+        assert_eq!(snap.pending_count, 1);
+        assert_eq!(snap.jobs[0].status, JobState::Queued);
+
+        // 5. Trigger mock AMI VarSet + FAXStatus and verify live WS updates
+        ami_trigger_tx.send("e2e-job-1".into()).await.unwrap();
+
+        let msg = ws_stream.next().await.unwrap().unwrap();
+        let snap: HistorySnapshot = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+        assert_eq!(snap.jobs[0].status, JobState::Sending);
+
+        let msg = ws_stream.next().await.unwrap().unwrap();
+        let snap: HistorySnapshot = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+        assert_eq!(snap.jobs[0].status, JobState::Success);
+        assert_eq!(snap.jobs[0].pages, Some(4));
+        assert_eq!(snap.pending_count, 0);
+        assert!(!tif_path.exists(), "TIFF should be deleted after AMI completion");
+    }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn prop_sanitize_accepts_10_or_11_digits_with_arbitrary_separators(
+                digits in "[0-9]{10,11}",
+                sep in "[- ()+.a-zA-Z]{0,3}",
+            ) {
+                let formatted = format!("{sep}{}{sep}{}{sep}", &digits[..3], &digits[3..]);
+                let result = sanitize_fax_number(&formatted);
+                prop_assert_eq!(result.unwrap(), digits);
+            }
+
+            #[test]
+            fn prop_sanitize_rejects_wrong_digit_counts(
+                digits in prop_oneof!["[0-9]{0,9}", "[0-9]{12,20}"]
+            ) {
+                prop_assert!(sanitize_fax_number(&digits).is_err());
+            }
+
+            #[test]
+            fn prop_call_file_always_contains_required_directives(
+                digits in "[0-9]{10,11}",
+                caller_id in "[A-Za-z0-9 <>\"]{1,30}",
+                job_id in "[a-z0-9-]{4,36}",
+            ) {
+                let tif = PathBuf::from(format!("/var/spool/asterisk/damfax/{job_id}.tif"));
+                let content = build_call_file(&digits, &caller_id, &job_id, &tif);
+                let expected_chan = format!("Channel: Local/{digits}@from-internal");
+                let expected_cid = format!("CallerID: {caller_id}");
+                let expected_var = format!("Setvar: FAX_JOB_ID={job_id}");
+                let expected_data = format!("Data: {},d", tif.display());
+                prop_assert!(content.contains(&expected_chan));
+                prop_assert!(content.contains(&expected_cid));
+                prop_assert!(content.contains(&expected_var));
+                prop_assert!(content.contains("Application: SendFAX"));
+                prop_assert!(content.contains(&expected_data));
+            }
+        }
     }
 }

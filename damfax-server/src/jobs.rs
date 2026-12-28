@@ -206,3 +206,57 @@ pub async fn run_reaper(spool_dir: PathBuf) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn arb_state() -> impl Strategy<Value = JobState> {
+        prop_oneof![
+            Just(JobState::Queued),
+            Just(JobState::Sending),
+            Just(JobState::Success),
+            Just(JobState::Failed),
+            Just(JobState::Cancelled),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn prop_trim_history_never_drops_active_jobs_and_respects_cap(
+            states in prop::collection::vec(arb_state(), 0..60),
+            max_history in 1usize..25,
+        ) {
+            let mut map = HashMap::new();
+            let mut active_ids = Vec::new();
+            for (idx, state) in states.into_iter().enumerate() {
+                let id = format!("job-{idx:03}");
+                if state.is_active() {
+                    active_ids.push(id.clone());
+                }
+                map.insert(
+                    id.clone(),
+                    FaxJob {
+                        id,
+                        number: "9055551234".into(),
+                        created_at: format!("2026-12-28T00:{:02}:{:02}Z", idx / 60, idx % 60),
+                        status: state,
+                        detail: "test".into(),
+                        pages: None,
+                        tif_path: PathBuf::new(),
+                    },
+                );
+            }
+
+            trim_history(&mut map, max_history);
+
+            // Every active job must survive trimming
+            for id in &active_ids {
+                prop_assert!(map.contains_key(id));
+            }
+            // Total size must be <= max(max_history, active_count)
+            prop_assert!(map.len() <= max_history.max(active_ids.len()));
+        }
+    }
+}
