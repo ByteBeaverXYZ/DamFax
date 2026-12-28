@@ -133,7 +133,7 @@ fn sanitize_fax_number(raw: &str) -> Result<String, (StatusCode, String)> {
     }
 }
 
-fn build_call_file(digits: &str, caller_id: &str, job_id: &str, tif_path: &PathBuf) -> String {
+fn build_call_file(digits: &str, caller_id: &str, job_id: &str, tif_path: &std::path::Path) -> String {
     format!(
         "Channel: Local/{digits}@from-internal\n\
          CallerID: {caller_id}\n\

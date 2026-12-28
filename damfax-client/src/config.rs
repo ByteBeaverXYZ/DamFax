@@ -121,7 +121,7 @@ mod tests {
         )
         .unwrap();
 
-        let (cfg, loaded_path) = ClientConfig::load_from_paths(&[path.clone()]).unwrap();
+        let (cfg, loaded_path) = ClientConfig::load_from_paths(std::slice::from_ref(&path)).unwrap();
         assert_eq!(loaded_path, path);
         assert_eq!(cfg.server_url, "http://192.168.1.10:8090");
         assert_eq!(cfg.api_token, "secret-123");
