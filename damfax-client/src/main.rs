@@ -265,7 +265,7 @@ impl eframe::App for DamFaxApp {
 
         // Drain one-shot worker updates
         if let Some(rx) = &self.rx {
-            while let Ok(evt) = rx.try_recv() {
+            if let Ok(evt) = rx.try_recv() {
                 match evt {
                     WorkerEvent::UploadDone(result) => {
                         self.sending = false;
@@ -281,7 +281,6 @@ impl eframe::App for DamFaxApp {
                                 self.status_is_error = true;
                             }
                         }
-                        break;
                     }
                     WorkerEvent::ConnectionTest(result) => {
                         self.testing_connection = false;
@@ -296,7 +295,6 @@ impl eframe::App for DamFaxApp {
                                 self.status_is_error = true;
                             }
                         }
-                        break;
                     }
                     WorkerEvent::CancelDone(result) => {
                         self.rx = None;
@@ -310,7 +308,6 @@ impl eframe::App for DamFaxApp {
                                 self.status_is_error = true;
                             }
                         }
-                        break;
                     }
                 }
             }
@@ -735,7 +732,7 @@ mod tests {
             prop_assert_eq!(&saved.server_url, &format!("http://{host}:{port}"));
             prop_assert_eq!(&saved.api_token, &token);
 
-            let (loaded, _) = ClientConfig::load_from_paths(&[path.clone()]).unwrap();
+            let (loaded, _) = ClientConfig::load_from_paths(std::slice::from_ref(&path)).unwrap();
             prop_assert_eq!(loaded, saved);
             let _ = std::fs::remove_dir_all(&dir);
         }
