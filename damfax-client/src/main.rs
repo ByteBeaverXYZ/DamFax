@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
+mod telemetry;
 
 use chrono::{DateTime, Local};
 use config::ClientConfig;
@@ -613,6 +614,7 @@ fn format_timestamp(iso: &str) -> String {
         .unwrap_or_else(|_| iso.to_string())
 }
 
+#[tracing::instrument(skip(cfg, number, path))]
 fn upload_fax(cfg: &ClientConfig, number: &str, path: &PathBuf) -> Result<FaxJob, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(60))
@@ -641,6 +643,7 @@ fn upload_fax(cfg: &ClientConfig, number: &str, path: &PathBuf) -> Result<FaxJob
         .map_err(|e| format!("Invalid server response: {e}"))
 }
 
+#[tracing::instrument(skip(cfg))]
 fn cancel_fax(cfg: &ClientConfig, id: &str) -> Result<String, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -662,6 +665,7 @@ fn cancel_fax(cfg: &ClientConfig, id: &str) -> Result<String, String> {
     }
 }
 
+#[tracing::instrument]
 fn test_connection(server_url: &str) -> Result<String, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(5))
@@ -681,6 +685,7 @@ fn test_connection(server_url: &str) -> Result<String, String> {
 }
 
 fn main() -> eframe::Result {
+    let _telemetry = telemetry::init_telemetry("damfax-client");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([540.0, 460.0]),
         ..Default::default()
@@ -690,4 +695,49 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(DamFaxApp::new(cc.egui_ctx.clone())))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn prop_to_ws_url_converts_scheme_and_strips_trailing_slashes(
+            use_https in any::<bool>(),
+            host in "[a-z0-9.-]{1,20}",
+            port in 1024u16..65535,
+            slashes in "/{0,5}",
+        ) {
+            let scheme = if use_https { "https://" } else { "http://" };
+            let input = format!("{scheme}{host}:{port}{slashes}");
+            let ws = to_ws_url(&input);
+            let expected_scheme = if use_https { "wss://" } else { "ws://" };
+            prop_assert!(ws.starts_with(expected_scheme));
+            prop_assert!(ws.ends_with("/ws"));
+            prop_assert!(!ws.ends_with("//ws"));
+        }
+
+        #[test]
+        fn prop_config_roundtrip_preserves_trimmed_values(
+            host in "[a-z0-9.-]{1,20}",
+            port in 1024u16..65535,
+            token in "[A-Za-z0-9_-]{8,48}",
+        ) {
+            let dir = std::env::temp_dir().join(format!("damfax-prop-cfg-{port}-{token}"));
+            let path = dir.join("config.toml");
+            let draft = ClientConfig {
+                server_url: format!("  http://{host}:{port}/  "),
+                api_token: format!("  {token}  "),
+            };
+            let saved = draft.save_to_path(&path).unwrap();
+            prop_assert_eq!(&saved.server_url, &format!("http://{host}:{port}"));
+            prop_assert_eq!(&saved.api_token, &token);
+
+            let (loaded, _) = ClientConfig::load_from_paths(&[path.clone()]).unwrap();
+            prop_assert_eq!(loaded, saved);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }
