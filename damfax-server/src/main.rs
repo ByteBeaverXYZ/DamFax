@@ -3,13 +3,20 @@ mod jobs;
 
 use ami::{run_ami_listener, AmiConfig};
 use axum::{
-    extract::{DefaultBodyLimit, Multipart, Path, State},
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        DefaultBodyLimit, Multipart, Path, Query, State,
+    },
     http::{HeaderMap, StatusCode},
+    response::IntoResponse,
     routing::{get, post},
     Json, Router,
 };
-use jobs::{new_job_store, run_reaper, FaxJob, JobState, JobStore};
-use std::{env, fs, path::PathBuf, sync::Arc, time::Instant};
+use jobs::{
+    cleanup_tif, now_iso8601, run_reaper, FaxJob, HistorySnapshot, JobManager, JobState, JobStore,
+};
+use serde::Deserialize;
+use std::{env, fs, path::PathBuf, sync::Arc};
 use tokio::process::Command;
 use uuid::Uuid;
 
@@ -43,11 +50,14 @@ async fn main() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(25);
+    let history_file = PathBuf::from(
+        env::var("DAMFAX_HISTORY_FILE").unwrap_or_else(|_| "/var/lib/damfax/history.json".into()),
+    );
 
-    let jobs = new_job_store();
+    let jobs = JobManager::new(Some(history_file));
 
     // Start 24h PHI cleanup reaper
-    tokio::spawn(run_reaper(jobs.clone(), spool_dir.clone()));
+    tokio::spawn(run_reaper(spool_dir.clone()));
 
     // Start Asterisk AMI listener if credentials are configured
     if let (Ok(username), Ok(secret)) = (
@@ -87,7 +97,10 @@ fn build_router(state: Arc<AppState>, max_upload_mb: usize) -> Router {
     Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/fax", post(send_fax))
+        .route("/faxes", get(list_faxes))
         .route("/fax/{id}", get(get_fax_status))
+        .route("/fax/{id}/cancel", post(cancel_fax))
+        .route("/ws", get(ws_handler))
         .layer(DefaultBodyLimit::max(max_upload_mb * 1024 * 1024))
         .with_state(state)
 }
@@ -218,19 +231,16 @@ async fn send_fax(
 
     let job = FaxJob {
         id: job_id.clone(),
+        number: digits.clone(),
+        created_at: now_iso8601(),
         status: JobState::Queued,
         detail: format!("Queued fax to {digits}"),
         pages: None,
         tif_path: tif_path.clone(),
-        updated_at: Instant::now(),
     };
 
     // Register job before moving .call file so AMI events can find it immediately
-    state
-        .jobs
-        .write()
-        .await
-        .insert(job_id.clone(), job.clone());
+    state.jobs.insert(job.clone()).await;
 
     let call_content = build_call_file(&digits, &state.caller_id, &job_id, &tif_path);
     let tmp_call = state.spool_dir.join(format!("{job_id}.call"));
@@ -240,7 +250,7 @@ async fn send_fax(
     {
         let _ = fs::remove_file(&tmp_call);
         let _ = fs::remove_file(&tif_path);
-        state.jobs.write().await.remove(&job_id);
+        state.jobs.remove(&job_id).await;
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Failed to queue Asterisk call file: {e}"),
@@ -250,6 +260,14 @@ async fn send_fax(
     Ok(Json(job))
 }
 
+async fn list_faxes(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<HistorySnapshot>, (StatusCode, String)> {
+    check_auth(&headers, &state.api_token)?;
+    Ok(Json(state.jobs.snapshot().await))
+}
+
 async fn get_fax_status(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -257,10 +275,120 @@ async fn get_fax_status(
 ) -> Result<Json<FaxJob>, (StatusCode, String)> {
     check_auth(&headers, &state.api_token)?;
 
-    let jobs = state.jobs.read().await;
-    match jobs.get(&id) {
-        Some(job) => Ok(Json(job.clone())),
+    match state.jobs.get(&id).await {
+        Some(job) => Ok(Json(job)),
         None => Err((StatusCode::NOT_FOUND, "Fax job not found".into())),
+    }
+}
+
+async fn cancel_fax(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<FaxJob>, (StatusCode, String)> {
+    check_auth(&headers, &state.api_token)?;
+
+    let Some(existing) = state.jobs.get(&id).await else {
+        return Err((StatusCode::NOT_FOUND, "Fax job not found".into()));
+    };
+
+    if existing.status != JobState::Queued {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("Cannot cancel fax in '{}' state", match existing.status {
+                JobState::Sending => "sending",
+                JobState::Success => "success",
+                JobState::Failed => "failed",
+                JobState::Cancelled => "cancelled",
+                JobState::Queued => "queued",
+            }),
+        ));
+    }
+
+    // Remove the queued .call file and spooled TIFF
+    let out_call = state.outgoing_dir.join(format!("{id}.call"));
+    let _ = fs::remove_file(&out_call);
+    cleanup_tif(&existing.tif_path);
+
+    let updated = state
+        .jobs
+        .update(&id, |job| {
+            job.status = JobState::Cancelled;
+            job.detail = "Cancelled by user".into();
+            true
+        })
+        .await
+        .ok_or((StatusCode::NOT_FOUND, "Fax job not found".into()))?;
+
+    Ok(Json(updated))
+}
+
+#[derive(Deserialize)]
+struct WsQuery {
+    token: Option<String>,
+}
+
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<WsQuery>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let header_ok = check_auth(&headers, &state.api_token).is_ok();
+    let query_ok = query
+        .token
+        .as_deref()
+        .map(|t| t == state.api_token)
+        .unwrap_or(false);
+
+    if !header_ok && !query_ok {
+        return Err((StatusCode::UNAUTHORIZED, "Invalid API token".into()));
+    }
+
+    Ok(ws.on_upgrade(move |socket| handle_ws(socket, state)))
+}
+
+async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
+    let mut rx = state.jobs.subscribe();
+
+    // Send initial snapshot immediately upon connect
+    let initial = state.jobs.snapshot().await;
+    if let Ok(json) = serde_json::to_string(&initial) {
+        if socket.send(Message::Text(json.into())).await.is_err() {
+            return;
+        }
+    }
+
+    loop {
+        tokio::select! {
+            msg = rx.recv() => {
+                match msg {
+                    Ok(json) => {
+                        if socket.send(Message::Text(json.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let snap = state.jobs.snapshot().await;
+                        if let Ok(json) = serde_json::to_string(&snap) {
+                            if socket.send(Message::Text(json.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Ping(p))) => {
+                        let _ = socket.send(Message::Pong(p)).await;
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 }
 
@@ -280,7 +408,7 @@ mod tests {
             caller_id: "\"DamFax Office\" <5550100>".into(),
             spool_dir: std::env::temp_dir().join("damfax-test-spool"),
             outgoing_dir: std::env::temp_dir().join("damfax-test-outgoing"),
-            jobs: new_job_store(),
+            jobs: JobManager::new(None),
         })
     }
 
@@ -377,17 +505,18 @@ mod tests {
     #[tokio::test]
     async fn status_endpoint_returns_existing_job_json() {
         let state = test_state();
-        state.jobs.write().await.insert(
-            "job-42".into(),
-            FaxJob {
+        state
+            .jobs
+            .insert(FaxJob {
                 id: "job-42".into(),
+                number: "9055551234".into(),
+                created_at: now_iso8601(),
                 status: JobState::Success,
                 detail: "Delivered (2 pages)".into(),
                 pages: Some(2),
                 tif_path: PathBuf::from("/tmp/job-42.tif"),
-                updated_at: Instant::now(),
-            },
-        );
+            })
+            .await;
 
         let app = build_router(state, 25);
         let resp = app
@@ -407,6 +536,89 @@ mod tests {
         assert_eq!(json["status"], "success");
         assert_eq!(json["pages"], 2);
         assert_eq!(json["detail"], "Delivered (2 pages)");
+    }
+
+    #[tokio::test]
+    async fn cancel_queued_fax_removes_call_and_tif_and_rejects_sending() {
+        let state = test_state();
+        let _ = fs::create_dir_all(&state.outgoing_dir);
+        let call_path = state.outgoing_dir.join("job-cancel.call");
+        let tif_path = std::env::temp_dir().join("damfax-cancel-test.tif");
+        fs::write(&call_path, b"call").unwrap();
+        fs::write(&tif_path, b"tif").unwrap();
+
+        state
+            .jobs
+            .insert(FaxJob {
+                id: "job-cancel".into(),
+                number: "9055551234".into(),
+                created_at: now_iso8601(),
+                status: JobState::Queued,
+                detail: "Queued".into(),
+                pages: None,
+                tif_path: tif_path.clone(),
+            })
+            .await;
+
+        let app = build_router(state.clone(), 25);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/fax/job-cancel/cancel")
+                    .header("authorization", "Bearer test-secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!call_path.exists());
+        assert!(!tif_path.exists());
+        assert_eq!(
+            state.jobs.get("job-cancel").await.unwrap().status,
+            JobState::Cancelled
+        );
+
+        // Second cancel returns 409 Conflict
+        let app = build_router(state, 25);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/fax/job-cancel/cancel")
+                    .header("authorization", "Bearer test-secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn history_persists_to_json_file_and_reloads() {
+        let history_path =
+            std::env::temp_dir().join(format!("damfax-history-{}.json", Uuid::new_v4()));
+        {
+            let mgr = JobManager::new(Some(history_path.clone()));
+            mgr.insert(FaxJob {
+                id: "job-persist".into(),
+                number: "9055559999".into(),
+                created_at: now_iso8601(),
+                status: JobState::Success,
+                detail: "Delivered (1 page)".into(),
+                pages: Some(1),
+                tif_path: PathBuf::new(),
+            })
+            .await;
+        }
+        let reloaded = JobManager::new(Some(history_path.clone()));
+        let snap = reloaded.snapshot().await;
+        assert_eq!(snap.jobs.len(), 1);
+        assert_eq!(snap.jobs[0].id, "job-persist");
+        assert_eq!(snap.jobs[0].number, "9055559999");
+        let _ = fs::remove_file(&history_path);
     }
 
     #[tokio::test]

@@ -1,5 +1,5 @@
 use crate::jobs::{cleanup_tif, JobState, JobStore};
-use std::{collections::HashMap, time::{Duration, Instant}};
+use std::{collections::HashMap, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::TcpStream,
@@ -91,14 +91,16 @@ pub async fn handle_ami_block(
                     if let Some(chan) = block.get("channel") {
                         channel_to_job.insert(chan.clone(), job_id.clone());
                     }
-                    let mut map = jobs.write().await;
-                    if let Some(job) = map.get_mut(job_id) {
+                    jobs.update(job_id, |job| {
                         if job.status == JobState::Queued {
                             job.status = JobState::Sending;
                             job.detail = "Dialing and negotiating fax...".into();
-                            job.updated_at = Instant::now();
+                            true
+                        } else {
+                            false
                         }
-                    }
+                    })
+                    .await;
                 }
             }
         }
@@ -129,31 +131,28 @@ pub async fn handle_ami_block(
 
             let succeeded = status_str.eq_ignore_ascii_case("SUCCESS");
 
-            let tif_to_delete = {
-                let mut map = jobs.write().await;
-                if let Some(job) = map.get_mut(&job_id) {
-                    job.status = if succeeded {
-                        JobState::Success
-                    } else {
-                        JobState::Failed
-                    };
-                    job.pages = pages;
-                    job.detail = if succeeded {
-                        match pages {
-                            Some(p) => format!("Delivered ({p} page{})", if p == 1 { "" } else { "s" }),
-                            None => "Delivered".into(),
-                        }
-                    } else if status_detail.is_empty() {
-                        "Fax transmission failed".into()
-                    } else {
-                        format!("Failed: {status_detail}")
-                    };
-                    job.updated_at = Instant::now();
-                    Some(job.tif_path.clone())
+            let mut tif_to_delete = None;
+            jobs.update(&job_id, |job| {
+                job.status = if succeeded {
+                    JobState::Success
                 } else {
-                    None
-                }
-            };
+                    JobState::Failed
+                };
+                job.pages = pages;
+                job.detail = if succeeded {
+                    match pages {
+                        Some(p) => format!("Delivered ({p} page{})", if p == 1 { "" } else { "s" }),
+                        None => "Delivered".into(),
+                    }
+                } else if status_detail.is_empty() {
+                    "Fax transmission failed".into()
+                } else {
+                    format!("Failed: {status_detail}")
+                };
+                tif_to_delete = Some(job.tif_path.clone());
+                true
+            })
+            .await;
 
             if let Some(path) = tif_to_delete {
                 cleanup_tif(&path);
@@ -179,21 +178,18 @@ pub async fn handle_ami_block(
                 .cloned()
                 .unwrap_or_else(|| "Call ended".into());
 
-            let tif_to_delete = {
-                let mut map = jobs.write().await;
-                if let Some(job) = map.get_mut(&job_id) {
-                    if job.status == JobState::Queued || job.status == JobState::Sending {
-                        job.status = JobState::Failed;
-                        job.detail = format!("Failed before completion ({cause_txt})");
-                        job.updated_at = Instant::now();
-                        Some(job.tif_path.clone())
-                    } else {
-                        None
-                    }
+            let mut tif_to_delete = None;
+            jobs.update(&job_id, |job| {
+                if job.status == JobState::Queued || job.status == JobState::Sending {
+                    job.status = JobState::Failed;
+                    job.detail = format!("Failed before completion ({cause_txt})");
+                    tif_to_delete = Some(job.tif_path.clone());
+                    true
                 } else {
-                    None
+                    false
                 }
-            };
+            })
+            .await;
 
             if let Some(path) = tif_to_delete {
                 cleanup_tif(&path);
@@ -222,23 +218,23 @@ fn lookup_job_id(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::jobs::{new_job_store, FaxJob};
+    use crate::jobs::{now_iso8601, FaxJob, JobManager};
     use std::path::PathBuf;
 
     #[tokio::test]
     async fn tracks_varset_then_faxstatus_success() {
-        let store = new_job_store();
-        store.write().await.insert(
-            "job-1".into(),
-            FaxJob {
+        let store = JobManager::new(None);
+        store
+            .insert(FaxJob {
                 id: "job-1".into(),
+                number: "9055551234".into(),
+                created_at: now_iso8601(),
                 status: JobState::Queued,
                 detail: "Queued".into(),
                 pages: None,
                 tif_path: PathBuf::from("/tmp/nonexistent-damfax-test.tif"),
-                updated_at: Instant::now(),
-            },
-        );
+            })
+            .await;
 
         let mut map = HashMap::new();
 
@@ -250,7 +246,7 @@ mod tests {
             ("channel".into(), "Local/9055551234@from-internal-0001;1".into()),
         ]);
         handle_ami_block(&varset, &mut map, &store).await;
-        assert_eq!(store.read().await.get("job-1").unwrap().status, JobState::Sending);
+        assert_eq!(store.get("job-1").await.unwrap().status, JobState::Sending);
 
         let fax_status = HashMap::from([
             ("event".into(), "FAXStatus".into()),
@@ -260,7 +256,7 @@ mod tests {
         ]);
         handle_ami_block(&fax_status, &mut map, &store).await;
 
-        let job = store.read().await.get("job-1").unwrap().clone();
+        let job = store.get("job-1").await.unwrap();
         assert_eq!(job.status, JobState::Success);
         assert_eq!(job.pages, Some(3));
         assert_eq!(job.detail, "Delivered (3 pages)");
@@ -268,18 +264,18 @@ mod tests {
 
     #[tokio::test]
     async fn hangup_marks_unfinished_job_failed() {
-        let store = new_job_store();
-        store.write().await.insert(
-            "job-2".into(),
-            FaxJob {
+        let store = JobManager::new(None);
+        store
+            .insert(FaxJob {
                 id: "job-2".into(),
+                number: "9055551234".into(),
+                created_at: now_iso8601(),
                 status: JobState::Sending,
                 detail: "Dialing".into(),
                 pages: None,
                 tif_path: PathBuf::from("/tmp/nonexistent-damfax-test2.tif"),
-                updated_at: Instant::now(),
-            },
-        );
+            })
+            .await;
 
         let mut map = HashMap::from([("1700000.2".into(), "job-2".into())]);
         let hangup = HashMap::from([
@@ -289,7 +285,7 @@ mod tests {
         ]);
         handle_ami_block(&hangup, &mut map, &store).await;
 
-        let job = store.read().await.get("job-2").unwrap().clone();
+        let job = store.get("job-2").await.unwrap();
         assert_eq!(job.status, JobState::Failed);
         assert!(job.detail.contains("User busy"));
     }
@@ -300,18 +296,18 @@ mod tests {
         std::fs::write(&tif_path, b"fake tiff").unwrap();
         assert!(tif_path.exists());
 
-        let store = new_job_store();
-        store.write().await.insert(
-            "job-3".into(),
-            FaxJob {
+        let store = JobManager::new(None);
+        store
+            .insert(FaxJob {
                 id: "job-3".into(),
+                number: "9055551234".into(),
+                created_at: now_iso8601(),
                 status: JobState::Sending,
                 detail: "Dialing".into(),
                 pages: None,
                 tif_path: tif_path.clone(),
-                updated_at: Instant::now(),
-            },
-        );
+            })
+            .await;
 
         let mut map = HashMap::from([("1700000.3".into(), "job-3".into())]);
         let fax_fail = HashMap::from([
@@ -323,7 +319,7 @@ mod tests {
         handle_ami_block(&fax_fail, &mut map, &store).await;
 
         assert!(!tif_path.exists(), "TIFF should be deleted immediately on completion");
-        let job = store.read().await.get("job-3").unwrap().clone();
+        let job = store.get("job-3").await.unwrap();
         assert_eq!(job.status, JobState::Failed);
         assert_eq!(job.detail, "Failed: NO_FAX_DETECTED");
 
@@ -335,7 +331,7 @@ mod tests {
         ]);
         handle_ami_block(&hangup, &mut map, &store).await;
         assert_eq!(
-            store.read().await.get("job-3").unwrap().detail,
+            store.get("job-3").await.unwrap().detail,
             "Failed: NO_FAX_DETECTED"
         );
     }
