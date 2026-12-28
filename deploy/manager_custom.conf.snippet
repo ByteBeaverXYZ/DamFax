@@ -1,0 +1,7 @@
+; Append to /etc/asterisk/manager_custom.conf, then run: asterisk -rx "manager reload"
+[damfax]
+secret = REPLACE_WITH_AMI_SECRET
+deny = 0.0.0.0/0.0.0.0
+permit = 127.0.0.1/255.255.255.0
+read = call,reporting
+write =

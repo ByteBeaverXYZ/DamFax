@@ -1,0 +1,14 @@
+[Unit]
+Description=ByteBeaver DamFax Server for FreePBX/Asterisk
+After=network-online.target asterisk.service
+
+[Service]
+User=asterisk
+Group=asterisk
+EnvironmentFile=/etc/damfax-server.env
+ExecStart=/usr/local/bin/damfax-server
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
