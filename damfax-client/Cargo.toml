@@ -1,0 +1,15 @@
+[package]
+name = "damfax-client"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "damfax"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.31"
+reqwest = { version = "0.12", features = ["blocking", "json", "multipart"] }
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"

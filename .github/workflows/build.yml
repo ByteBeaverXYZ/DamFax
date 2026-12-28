@@ -1,0 +1,67 @@
+name: Build DamFax
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --workspace
+
+  build-server:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Install musl-tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build static damfax-server
+        run: cargo build --release -p damfax-server --target x86_64-unknown-linux-musl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: damfax-server-linux-x86_64-musl
+          path: target/x86_64-unknown-linux-musl/release/damfax-server
+
+  build-client-windows:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build damfax.exe
+        run: cargo build --release -p damfax-client
+      - uses: actions/upload-artifact@v4
+        with:
+          name: damfax-windows-x86_64
+          path: |
+            target/release/damfax.exe
+            damfax-client/config.example.toml
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-server, build-client-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/damfax-server-linux-x86_64-musl/damfax-server
+            artifacts/damfax-windows-x86_64/damfax.exe
+            artifacts/damfax-windows-x86_64/config.example.toml
