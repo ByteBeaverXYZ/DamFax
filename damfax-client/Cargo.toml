@@ -24,4 +24,5 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tungstenite = { version = "0.26", features = ["native-tls"] }
 
 [dev-dependencies]
+gpui-kit = { version = "1.2", features = ["test-support"] }
 proptest = "1"

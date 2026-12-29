@@ -69,9 +69,24 @@ struct DamFaxApp {
     pending_count: usize,
 }
 
+impl Drop for DamFaxApp {
+    fn drop(&mut self) {
+        if let Some(stop) = self.ws_stop.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 impl DamFaxApp {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let loaded = ClientConfig::load().ok();
+        Self::new_with_config(ClientConfig::load().ok(), window, cx)
+    }
+
+    fn new_with_config(
+        loaded: Option<(ClientConfig, PathBuf)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (initial_url, initial_token, config, config_path, show_settings, status) = match loaded
         {
             Some((cfg, path)) => (
@@ -995,5 +1010,418 @@ mod tests {
             prop_assert_eq!(loaded, saved);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+}
+
+#[cfg(test)]
+mod ui_integration_tests {
+    use super::{ClientConfig, DamFaxApp};
+    use gpui_kit::{ExternalPaths, TestAppContext, VisualTestContext};
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+        path::PathBuf,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        },
+        thread,
+        time::{Duration, SystemTime, UNIX_EPOCH},
+    };
+    use tungstenite::Message;
+
+    #[derive(Clone)]
+    struct MockBehavior {
+        expected_token: String,
+        health_status: u16,
+        fax_status: u16,
+        ws_snapshot_json: Option<String>,
+    }
+
+    struct MockDamFaxServer {
+        base_url: String,
+        stop: Arc<AtomicBool>,
+        requests: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Drop for MockDamFaxServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            // Wake the accept loop so the thread exits promptly.
+            if let Some(addr) = self.base_url.strip_prefix("http://") {
+                let _ = TcpStream::connect(addr);
+            }
+        }
+    }
+
+    impl MockDamFaxServer {
+        fn start(behavior: MockBehavior) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+            let addr = listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let requests = Arc::new(Mutex::new(Vec::new()));
+
+            let stop_bg = stop.clone();
+            let reqs_bg = requests.clone();
+
+            thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let Ok(stream) = stream else { continue };
+                    let b = behavior.clone();
+                    let reqs = reqs_bg.clone();
+                    let stop_conn = stop_bg.clone();
+                    thread::spawn(move || {
+                        handle_mock_connection(stream, b, reqs, stop_conn);
+                    });
+                }
+            });
+
+            Self {
+                base_url: format!("http://{addr}"),
+                stop,
+                requests,
+            }
+        }
+
+        fn recorded_requests(&self) -> Vec<String> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    fn handle_mock_connection(
+        mut stream: TcpStream,
+        behavior: MockBehavior,
+        requests: Arc<Mutex<Vec<String>>>,
+        stop: Arc<AtomicBool>,
+    ) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut peek_buf = [0u8; 2048];
+        let Ok(n) = stream.peek(&mut peek_buf) else {
+            return;
+        };
+        let head = String::from_utf8_lossy(&peek_buf[..n]).to_string();
+        let first_line = head.lines().next().unwrap_or("").to_string();
+
+        if first_line.starts_with("GET /ws ") {
+            requests.lock().unwrap().push(first_line);
+            if let Ok(mut ws) = tungstenite::accept(stream) {
+                if let Some(json) = behavior.ws_snapshot_json {
+                    let _ = ws.send(Message::Text(json.into()));
+                }
+                while !stop.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                let _ = ws.close(None);
+            }
+            return;
+        }
+
+        // Drain headers + body for HTTP requests
+        let mut raw = vec![0u8; 16384];
+        let _ = stream.read(&mut raw);
+        requests.lock().unwrap().push(first_line.clone());
+
+        let has_valid_auth = head
+            .lines()
+            .any(|l| l.eq_ignore_ascii_case(&format!("authorization: Bearer {}", behavior.expected_token)));
+
+        let (status_line, body) = if first_line.starts_with("GET /health ") {
+            if behavior.health_status == 200 {
+                ("200 OK", r#"{"status":"ok"}"#.to_string())
+            } else {
+                ("500 Internal Server Error", "unhealthy".to_string())
+            }
+        } else if first_line.starts_with("POST /fax ") {
+            if !has_valid_auth || behavior.fax_status == 401 {
+                ("401 Unauthorized", "invalid token".to_string())
+            } else if behavior.fax_status == 200 {
+                (
+                    "200 OK",
+                    r#"{"id":"job-42","number":"9055551234","created_at":"2026-01-01T12:00:00Z","status":"queued","detail":"Queued for 9055551234","pages":null}"#.to_string(),
+                )
+            } else {
+                ("500 Internal Server Error", "server error".to_string())
+            }
+        } else if first_line.starts_with("POST /fax/") && first_line.contains("/cancel ") {
+            if !has_valid_auth {
+                ("401 Unauthorized", "invalid token".to_string())
+            } else {
+                ("200 OK", r#"{"status":"cancelled"}"#.to_string())
+            }
+        } else {
+            ("404 Not Found", "not found".to_string())
+        };
+
+        let response = format!(
+            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    }
+
+    fn temp_path(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("damfax-ui-test-{nanos}-{name}"))
+    }
+
+    fn open_app(
+        cx: &mut TestAppContext,
+        loaded: Option<(ClientConfig, PathBuf)>,
+    ) -> (gpui_kit::Entity<DamFaxApp>, &mut VisualTestContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        cx.add_window_view(|window, cx| DamFaxApp::new_with_config(loaded, window, cx))
+    }
+
+    #[gpui_kit::test]
+    async fn test_first_time_setup_connection_test_and_save_settings(cx: &mut TestAppContext) {
+        let server = MockDamFaxServer::start(MockBehavior {
+            expected_token: "secret-tok".into(),
+            health_status: 200,
+            fax_status: 200,
+            ws_snapshot_json: None,
+        });
+        let cfg_path = temp_path("config.toml");
+
+        let (app, vcx) = open_app(cx, None);
+
+        // Starts on Settings screen when no config exists
+        app.read_with(vcx, |app, _| {
+            assert!(app.show_settings);
+            assert!(app.config.is_none());
+        });
+
+        // Fill in Server URL and API Token inputs
+        let server_url = server.base_url.clone();
+        app.update_in(vcx, |app, window, cx| {
+            app.config_path = Some(cfg_path.clone());
+            app.server_url_input.update(cx, |input, cx| {
+                input.set_value(server_url, window, cx);
+            });
+            app.api_token_input.update(cx, |input, cx| {
+                input.set_value("secret-tok", window, cx);
+            });
+            app.run_connection_test(cx);
+        });
+
+        vcx.run_until_parked();
+
+        app.read_with(vcx, |app, _| {
+            assert!(!app.testing_connection);
+            assert!(!app.status_is_error);
+            assert_eq!(app.status, "Connected to DamFax server (OK).");
+        });
+
+        // Save settings -> persists config.toml and switches to main screen
+        app.update(vcx, |app, cx| {
+            app.save_settings(cx);
+        });
+
+        app.read_with(vcx, |app, _| {
+            assert!(!app.show_settings);
+            assert!(!app.status_is_error);
+            assert_eq!(
+                app.config.as_ref().map(|c| c.api_token.as_str()),
+                Some("secret-tok")
+            );
+        });
+        assert!(cfg_path.is_file());
+        assert!(server
+            .recorded_requests()
+            .iter()
+            .any(|r| r.starts_with("GET /health")));
+
+        let _ = std::fs::remove_file(&cfg_path);
+    }
+
+    #[gpui_kit::test]
+    async fn test_drop_zone_accepts_pdf_and_rejects_non_pdf(cx: &mut TestAppContext) {
+        let cfg = ClientConfig {
+            server_url: "http://127.0.0.1:9".into(),
+            api_token: "tok".into(),
+        };
+        let (app, vcx) = open_app(cx, Some((cfg, temp_path("cfg.toml"))));
+
+        // Non-PDF file is rejected
+        app.update_in(vcx, |app, window, cx| {
+            let paths = ExternalPaths(vec![PathBuf::from("/tmp/notes.txt")].into());
+            app.handle_drop(&paths, window, cx);
+        });
+        app.read_with(vcx, |app, _| {
+            assert!(app.pdf_path.is_none());
+            assert!(app.status_is_error);
+            assert!(app.status.contains("Only PDF"));
+        });
+
+        // PDF file is accepted
+        app.update_in(vcx, |app, window, cx| {
+            let paths = ExternalPaths(vec![PathBuf::from("/tmp/referral.pdf")].into());
+            app.handle_drop(&paths, window, cx);
+        });
+        app.read_with(vcx, |app, _| {
+            assert_eq!(app.pdf_path, Some(PathBuf::from("/tmp/referral.pdf")));
+            assert!(!app.status_is_error);
+            assert!(app.status.contains("referral.pdf"));
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn test_send_fax_uploads_to_mock_server_and_clears_pdf(cx: &mut TestAppContext) {
+        let server = MockDamFaxServer::start(MockBehavior {
+            expected_token: "fax-token-123".into(),
+            health_status: 200,
+            fax_status: 200,
+            ws_snapshot_json: None,
+        });
+        let pdf_file = temp_path("sample.pdf");
+        std::fs::write(&pdf_file, b"%PDF-1.4 mock content").unwrap();
+
+        let cfg = ClientConfig {
+            server_url: server.base_url.clone(),
+            api_token: "fax-token-123".into(),
+        };
+        let (app, vcx) = open_app(cx, Some((cfg, temp_path("cfg.toml"))));
+
+        app.update_in(vcx, |app, window, cx| {
+            app.fax_number_input.update(cx, |input, cx| {
+                input.set_value("905-555-1234", window, cx);
+            });
+            let paths = ExternalPaths(vec![pdf_file.clone()].into());
+            app.handle_drop(&paths, window, cx);
+            app.send_fax(cx);
+        });
+
+        vcx.run_until_parked();
+
+        app.read_with(vcx, |app, _| {
+            assert!(!app.sending);
+            assert!(app.pdf_path.is_none());
+            assert!(!app.status_is_error);
+            assert_eq!(app.status, "Queued for 9055551234");
+        });
+        assert!(server
+            .recorded_requests()
+            .iter()
+            .any(|r| r.starts_with("POST /fax ")));
+
+        let _ = std::fs::remove_file(&pdf_file);
+    }
+
+    #[gpui_kit::test]
+    async fn test_websocket_history_sync_and_cancel_queued_fax(cx: &mut TestAppContext) {
+        let snapshot = r#"{
+            "jobs": [
+                {
+                    "id": "job-99",
+                    "number": "9055550199",
+                    "created_at": "2026-01-01T12:00:00Z",
+                    "status": "queued",
+                    "detail": "Queued for 9055550199",
+                    "pages": null
+                }
+            ],
+            "pending_count": 1
+        }"#;
+        let server = MockDamFaxServer::start(MockBehavior {
+            expected_token: "ws-token".into(),
+            health_status: 200,
+            fax_status: 200,
+            ws_snapshot_json: Some(snapshot.into()),
+        });
+
+        let cfg = ClientConfig {
+            server_url: server.base_url.clone(),
+            api_token: "ws-token".into(),
+        };
+        let (app, vcx) = open_app(cx, Some((cfg, temp_path("cfg.toml"))));
+
+        // Give the background OS thread a moment to connect & push the WS snapshot,
+        // then advance GPUI's simulated timer so the poll task drains the channel.
+        for _ in 0..10 {
+            thread::sleep(Duration::from_millis(25));
+            vcx.executor().advance_clock(Duration::from_millis(200));
+            vcx.run_until_parked();
+            let synced = app.read_with(vcx, |app, _| app.ws_connected && app.history.len() == 1);
+            if synced {
+                break;
+            }
+        }
+
+        app.read_with(vcx, |app, _| {
+            assert!(app.ws_connected, "expected WebSocket to connect");
+            assert_eq!(app.history.len(), 1);
+            assert_eq!(app.history[0].id, "job-99");
+            assert_eq!(app.pending_count, 1);
+        });
+
+        // Cancel the queued fax via mocked POST /fax/job-99/cancel
+        app.update(vcx, |app, cx| {
+            app.cancel_job("job-99".into(), cx);
+        });
+        vcx.run_until_parked();
+
+        app.read_with(vcx, |app, _| {
+            assert!(!app.status_is_error);
+            assert_eq!(app.status, "Fax cancelled.");
+        });
+        assert!(server
+            .recorded_requests()
+            .iter()
+            .any(|r| r.starts_with("POST /fax/job-99/cancel ")));
+    }
+
+    #[gpui_kit::test]
+    async fn test_server_errors_surface_in_status_bar(cx: &mut TestAppContext) {
+        let server = MockDamFaxServer::start(MockBehavior {
+            expected_token: "good-token".into(),
+            health_status: 500,
+            fax_status: 401,
+            ws_snapshot_json: None,
+        });
+        let pdf_file = temp_path("err.pdf");
+        std::fs::write(&pdf_file, b"%PDF-1.4").unwrap();
+
+        let cfg = ClientConfig {
+            server_url: server.base_url.clone(),
+            api_token: "wrong-token".into(),
+        };
+        let (app, vcx) = open_app(cx, Some((cfg, temp_path("cfg.toml"))));
+
+        // Health check 500
+        app.update(vcx, |app, cx| {
+            app.run_connection_test(cx);
+        });
+        vcx.run_until_parked();
+        app.read_with(vcx, |app, _| {
+            assert!(app.status_is_error);
+            assert!(app.status.contains("Connection failed"));
+        });
+
+        // Fax upload 401
+        app.update_in(vcx, |app, window, cx| {
+            app.fax_number_input.update(cx, |input, cx| {
+                input.set_value("9055551234", window, cx);
+            });
+            app.pdf_path = Some(pdf_file.clone());
+            app.send_fax(cx);
+        });
+        vcx.run_until_parked();
+        app.read_with(vcx, |app, _| {
+            assert!(!app.sending);
+            assert!(app.status_is_error);
+            assert!(app.status.contains("401"));
+            // PDF stays selected so the user can retry after fixing token
+            assert!(app.pdf_path.is_some());
+        });
+
+        let _ = std::fs::remove_file(&pdf_file);
     }
 }
