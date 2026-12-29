@@ -43,12 +43,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Build damfax.exe
         run: cargo build --release -p damfax-client
+      - name: Stage Windows release files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-win | Out-Null
+          Copy-Item target/release/damfax.exe dist-win/
+          Copy-Item damfax-client/config.example.toml dist-win/
       - uses: actions/upload-artifact@v7
         with:
           name: damfax-windows-x86_64
-          path: |
-            target/release/damfax.exe
-            damfax-client/config.example.toml
+          path: dist-win/
 
   release:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
