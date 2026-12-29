@@ -5,7 +5,13 @@ mod telemetry;
 
 use chrono::{DateTime, Local};
 use config::ClientConfig;
-use eframe::egui;
+use gpui_kit::component::{
+    button::{Button, ButtonVariants as _},
+    input::{Input, InputState},
+    ActiveTheme as _, Disableable as _, Root, Sizable as _,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
 use serde::Deserialize;
 use std::{
     path::PathBuf,
@@ -38,12 +44,6 @@ struct HistorySnapshot {
     pending_count: usize,
 }
 
-enum WorkerEvent {
-    UploadDone(Result<FaxJob, String>),
-    ConnectionTest(Result<String, String>),
-    CancelDone(Result<String, String>),
-}
-
 enum WsEvent {
     Connected,
     Disconnected,
@@ -54,17 +54,15 @@ struct DamFaxApp {
     config: Option<ClientConfig>,
     config_path: Option<PathBuf>,
     show_settings: bool,
-    settings_server_url: String,
-    settings_api_token: String,
     show_token: bool,
     testing_connection: bool,
-    fax_number: String,
+    fax_number_input: Entity<InputState>,
+    server_url_input: Entity<InputState>,
+    api_token_input: Entity<InputState>,
     pdf_path: Option<PathBuf>,
     status: String,
     status_is_error: bool,
     sending: bool,
-    rx: Option<Receiver<WorkerEvent>>,
-    ws_rx: Option<Receiver<WsEvent>>,
     ws_stop: Option<Arc<AtomicBool>>,
     ws_connected: bool,
     history: Vec<FaxJob>,
@@ -72,63 +70,76 @@ struct DamFaxApp {
 }
 
 impl DamFaxApp {
-    fn new(ctx: egui::Context) -> Self {
-        match ClientConfig::load() {
-            Ok((cfg, path)) => {
-                let mut app = Self {
-                    settings_server_url: cfg.server_url.clone(),
-                    settings_api_token: cfg.api_token.clone(),
-                    config: Some(cfg.clone()),
-                    config_path: Some(path),
-                    show_settings: false,
-                    show_token: false,
-                    testing_connection: false,
-                    fax_number: String::new(),
-                    pdf_path: None,
-                    status: "Ready — enter a fax number and pick or drop a PDF.".into(),
-                    status_is_error: false,
-                    sending: false,
-                    rx: None,
-                    ws_rx: None,
-                    ws_stop: None,
-                    ws_connected: false,
-                    history: Vec::new(),
-                    pending_count: 0,
-                };
-                app.start_ws(cfg, ctx);
-                app
-            }
-            Err(_err) => Self {
-                config: None,
-                config_path: None,
-                show_settings: true,
-                settings_server_url: "http://192.168.1.10:8090".into(),
-                settings_api_token: String::new(),
-                show_token: false,
-                testing_connection: false,
-                fax_number: String::new(),
-                pdf_path: None,
-                status: "First-time setup: enter your DamFax server URL and API token.".into(),
-                status_is_error: false,
-                sending: false,
-                rx: None,
-                ws_rx: None,
-                ws_stop: None,
-                ws_connected: false,
-                history: Vec::new(),
-                pending_count: 0,
-            },
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let loaded = ClientConfig::load().ok();
+        let (initial_url, initial_token, config, config_path, show_settings, status) = match loaded
+        {
+            Some((cfg, path)) => (
+                cfg.server_url.clone(),
+                cfg.api_token.clone(),
+                Some(cfg),
+                Some(path),
+                false,
+                "Ready — enter a fax number and pick or drop a PDF.".to_string(),
+            ),
+            None => (
+                "http://192.168.1.10:8090".to_string(),
+                String::new(),
+                None,
+                None,
+                true,
+                "First-time setup: enter your DamFax server URL and API token.".to_string(),
+            ),
+        };
+
+        let fax_number_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("e.g. 905-555-1234")
+        });
+        let server_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("http://192.168.1.10:8090")
+                .default_value(initial_url)
+        });
+        let api_token_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Paste DAMFAX_API_TOKEN")
+                .masked(true)
+                .default_value(initial_token)
+        });
+
+        let mut app = Self {
+            config: config.clone(),
+            config_path,
+            show_settings,
+            show_token: false,
+            testing_connection: false,
+            fax_number_input,
+            server_url_input,
+            api_token_input,
+            pdf_path: None,
+            status,
+            status_is_error: false,
+            sending: false,
+            ws_stop: None,
+            ws_connected: false,
+            history: Vec::new(),
+            pending_count: 0,
+        };
+
+        if let Some(cfg) = config {
+            app.start_ws(cfg, cx);
         }
+
+        app
     }
 
-    fn start_ws(&mut self, cfg: ClientConfig, ctx: egui::Context) {
+    fn start_ws(&mut self, cfg: ClientConfig, cx: &mut Context<Self>) {
         if let Some(stop) = self.ws_stop.take() {
             stop.store(true, Ordering::Relaxed);
         }
         let stop = Arc::new(AtomicBool::new(false));
         let stop_clone = stop.clone();
-        let (tx, rx) = mpsc::channel();
-        self.ws_rx = Some(rx);
+        let (tx, rx): (_, Receiver<WsEvent>) = mpsc::channel();
         self.ws_stop = Some(stop);
         self.ws_connected = false;
 
@@ -145,7 +156,6 @@ impl DamFaxApp {
                 if let Ok(req) = req_result {
                     if let Ok((mut socket, _)) = tungstenite::connect(req) {
                         let _ = tx.send(WsEvent::Connected);
-                        ctx.request_repaint();
 
                         loop {
                             if stop_clone.load(Ordering::Relaxed) {
@@ -158,7 +168,6 @@ impl DamFaxApp {
                                         serde_json::from_str::<HistorySnapshot>(&text)
                                     {
                                         let _ = tx.send(WsEvent::Snapshot(snap));
-                                        ctx.request_repaint();
                                     }
                                 }
                                 Ok(Message::Close(_)) | Err(_) => break,
@@ -167,11 +176,9 @@ impl DamFaxApp {
                         }
 
                         let _ = tx.send(WsEvent::Disconnected);
-                        ctx.request_repaint();
                     }
                 }
 
-                // Wait 3s before reconnecting
                 for _ in 0..30 {
                     if stop_clone.load(Ordering::Relaxed) {
                         return;
@@ -180,9 +187,38 @@ impl DamFaxApp {
                 }
             }
         });
+
+        let stop_poll = self.ws_stop.clone().unwrap();
+        cx.spawn(async move |this, cx| {
+            while !stop_poll.load(Ordering::Relaxed) {
+                let mut events = Vec::new();
+                while let Ok(evt) = rx.try_recv() {
+                    events.push(evt);
+                }
+                if !events.is_empty() {
+                    let _ = this.update(cx, |app, cx| {
+                        for evt in events {
+                            match evt {
+                                WsEvent::Connected => app.ws_connected = true,
+                                WsEvent::Disconnected => app.ws_connected = false,
+                                WsEvent::Snapshot(snap) => {
+                                    app.history = snap.jobs;
+                                    app.pending_count = snap.pending_count;
+                                }
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+            }
+        })
+        .detach();
     }
 
-    fn save_settings(&mut self, ctx: &egui::Context) {
+    fn save_settings(&mut self, cx: &mut Context<Self>) {
         let target_path = match &self.config_path {
             Some(p) => p.clone(),
             None => match ClientConfig::default_save_path() {
@@ -190,407 +226,619 @@ impl DamFaxApp {
                 Err(e) => {
                     self.status = e;
                     self.status_is_error = true;
+                    cx.notify();
                     return;
                 }
             },
         };
 
+        let server_url = self.server_url_input.read(cx).value().to_string();
+        let api_token = self.api_token_input.read(cx).value().to_string();
+
         let draft = ClientConfig {
-            server_url: self.settings_server_url.clone(),
-            api_token: self.settings_api_token.clone(),
+            server_url,
+            api_token,
         };
 
         match draft.save_to_path(&target_path) {
             Ok(saved) => {
-                self.settings_server_url = saved.server_url.clone();
-                self.settings_api_token = saved.api_token.clone();
                 self.config = Some(saved.clone());
                 self.config_path = Some(target_path.clone());
                 self.show_settings = false;
                 self.status = format!("Saved settings to {}", target_path.display());
                 self.status_is_error = false;
-                self.start_ws(saved, ctx.clone());
+                self.start_ws(saved, cx);
             }
             Err(err) => {
                 self.status = err;
                 self.status_is_error = true;
             }
         }
+        cx.notify();
+    }
+
+    fn pick_pdf(&mut self, cx: &mut Context<Self>) {
+        if self.sending || self.config.is_none() {
+            return;
+        }
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("PDF", &["pdf"])
+            .pick_file()
+        {
+            self.status = format!(
+                "Selected {}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            );
+            self.status_is_error = false;
+            self.pdf_path = Some(path);
+            cx.notify();
+        }
+    }
+
+    fn handle_drop(&mut self, paths: &ExternalPaths, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.sending || self.config.is_none() {
+            return;
+        }
+        if let Some(path) = paths.paths().first() {
+            let is_pdf = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("pdf"))
+                .unwrap_or(false);
+            if is_pdf {
+                self.pdf_path = Some(path.clone());
+                self.status = format!(
+                    "Selected {}",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                );
+                self.status_is_error = false;
+            } else {
+                self.status = "Only PDF files are supported.".into();
+                self.status_is_error = true;
+            }
+            cx.notify();
+        }
+    }
+
+    fn send_fax(&mut self, cx: &mut Context<Self>) {
+        let Some(cfg) = self.config.clone() else {
+            return;
+        };
+        let Some(path) = self.pdf_path.clone() else {
+            return;
+        };
+        let number = self.fax_number_input.read(cx).value().trim().to_string();
+        if number.is_empty() || self.sending {
+            return;
+        }
+
+        self.sending = true;
+        self.status = "Uploading PDF...".into();
+        self.status_is_error = false;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { upload_fax(&cfg, &number, &path) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.sending = false;
+                match result {
+                    Ok(job) => {
+                        app.pdf_path = None;
+                        app.status = job.detail;
+                        app.status_is_error = false;
+                    }
+                    Err(err) => {
+                        app.status = format!("Error: {err}");
+                        app.status_is_error = true;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_job(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(cfg) = self.config.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { cancel_fax(&cfg, &id) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match result {
+                    Ok(msg) => {
+                        app.status = msg;
+                        app.status_is_error = false;
+                    }
+                    Err(err) => {
+                        app.status = format!("Cancel failed: {err}");
+                        app.status_is_error = true;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn run_connection_test(&mut self, cx: &mut Context<Self>) {
+        let url = self
+            .server_url_input
+            .read(cx)
+            .value()
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        if url.is_empty() || self.testing_connection {
+            return;
+        }
+        self.testing_connection = true;
+        self.status = format!("Testing connection to {url}...");
+        self.status_is_error = false;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { test_connection(&url) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.testing_connection = false;
+                match result {
+                    Ok(msg) => {
+                        app.status = msg;
+                        app.status_is_error = false;
+                    }
+                    Err(err) => {
+                        app.status = format!("Connection failed: {err}");
+                        app.status_is_error = true;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 
-impl eframe::App for DamFaxApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Handle drag-and-drop PDF files
-        let mut hovering_file = false;
-        if !self.show_settings && !self.sending && self.config.is_some() {
-            ctx.input(|i| {
-                hovering_file = !i.raw.hovered_files.is_empty();
-                if let Some(file) = i.raw.dropped_files.first() {
-                    if let Some(path) = &file.path {
-                        let is_pdf = path
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .map(|e| e.eq_ignore_ascii_case("pdf"))
-                            .unwrap_or(false);
-                        if is_pdf {
-                            self.pdf_path = Some(path.clone());
-                            self.status = format!(
-                                "Selected {}",
-                                path.file_name().unwrap_or_default().to_string_lossy()
-                            );
-                            self.status_is_error = false;
-                        } else {
-                            self.status = "Only PDF files are supported.".into();
-                            self.status_is_error = true;
-                        }
-                    }
-                }
-            });
-        }
+impl Render for DamFaxApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let can_toggle = !self.sending
+            && !self.testing_connection
+            && (!self.show_settings || self.config.is_some());
 
-        // Drain WebSocket updates
-        if let Some(ws_rx) = &self.ws_rx {
-            while let Ok(evt) = ws_rx.try_recv() {
-                match evt {
-                    WsEvent::Connected => self.ws_connected = true,
-                    WsEvent::Disconnected => self.ws_connected = false,
-                    WsEvent::Snapshot(snap) => {
-                        self.history = snap.jobs;
-                        self.pending_count = snap.pending_count;
-                    }
-                }
-            }
-        }
-
-        // Drain one-shot worker updates
-        if let Some(rx) = &self.rx {
-            if let Ok(evt) = rx.try_recv() {
-                match evt {
-                    WorkerEvent::UploadDone(result) => {
-                        self.sending = false;
-                        self.rx = None;
-                        match result {
-                            Ok(job) => {
-                                self.pdf_path = None;
-                                self.status = job.detail;
-                                self.status_is_error = false;
-                            }
-                            Err(err) => {
-                                self.status = format!("Error: {err}");
-                                self.status_is_error = true;
-                            }
-                        }
-                    }
-                    WorkerEvent::ConnectionTest(result) => {
-                        self.testing_connection = false;
-                        self.rx = None;
-                        match result {
-                            Ok(msg) => {
-                                self.status = msg;
-                                self.status_is_error = false;
-                            }
-                            Err(err) => {
-                                self.status = format!("Connection failed: {err}");
-                                self.status_is_error = true;
-                            }
-                        }
-                    }
-                    WorkerEvent::CancelDone(result) => {
-                        self.rx = None;
-                        match result {
-                            Ok(msg) => {
-                                self.status = msg;
-                                self.status_is_error = false;
-                            }
-                            Err(err) => {
-                                self.status = format!("Cancel failed: {err}");
-                                self.status_is_error = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading(if self.show_settings {
-                    "DamFax — Settings"
-                } else {
-                    "DamFax — Send Fax"
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let label = if self.show_settings { "Back" } else { "Settings" };
-                    let can_toggle = !self.sending
-                        && !self.testing_connection
-                        && (!self.show_settings || self.config.is_some());
-                    if ui.add_enabled(can_toggle, egui::Button::new(label)).clicked() {
-                        self.show_settings = !self.show_settings;
-                    }
-                    if !self.show_settings && self.config.is_some() {
-                        let (dot_color, text) = if self.ws_connected {
-                            (egui::Color32::from_rgb(70, 175, 95), "Live")
-                        } else {
-                            (egui::Color32::from_rgb(200, 140, 50), "Reconnecting...")
-                        };
-                        ui.colored_label(dot_color, format!("● {text}"));
-                    }
-                });
-            });
-            ui.add_space(10.0);
-
-            if self.show_settings {
-                ui.horizontal(|ui| {
-                    ui.label("Server URL:");
-                    ui.text_edit_singleline(&mut self.settings_server_url);
-                });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label("API Token: ");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.settings_api_token)
-                            .password(!self.show_token),
-                    );
-                    ui.checkbox(&mut self.show_token, "Show");
-                });
-                ui.add_space(8.0);
-                let save_dest = self
-                    .config_path
-                    .clone()
-                    .or_else(|| ClientConfig::default_save_path().ok())
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default();
-                ui.small(format!("Config file: {save_dest}"));
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(!self.testing_connection, egui::Button::new("Save Settings"))
-                        .clicked()
-                    {
-                        self.save_settings(ctx);
-                    }
-                    let test_label = if self.testing_connection {
-                        "Testing..."
-                    } else {
-                        "Test Connection"
-                    };
-                    if ui
-                        .add_enabled(
-                            !self.testing_connection && !self.settings_server_url.trim().is_empty(),
-                            egui::Button::new(test_label),
-                        )
-                        .clicked()
-                    {
-                        let url = self
-                            .settings_server_url
-                            .trim()
-                            .trim_end_matches('/')
-                            .to_string();
-                        let (tx, rx) = mpsc::channel();
-                        self.testing_connection = true;
-                        self.status = format!("Testing connection to {url}...");
-                        self.status_is_error = false;
-                        self.rx = Some(rx);
-
-                        let ctx_clone = ctx.clone();
-                        thread::spawn(move || {
-                            let res = test_connection(&url);
-                            let _ = tx.send(WorkerEvent::ConnectionTest(res));
-                            ctx_clone.request_repaint();
-                        });
-                    }
-                });
-            } else {
-                ui.horizontal(|ui| {
-                    ui.label("Fax Number:");
-                    ui.add_enabled(
-                        !self.sending && self.config.is_some(),
-                        egui::TextEdit::singleline(&mut self.fax_number)
-                            .hint_text("e.g. 905-555-1234"),
-                    );
-                });
-
-                ui.add_space(10.0);
-
-                // Visual PDF drop zone
-                let drop_enabled = !self.sending && self.config.is_some();
-                let (bg_color, stroke_color, stroke_width) = if hovering_file {
-                    (
-                        egui::Color32::from_rgba_unmultiplied(60, 140, 230, 38),
-                        egui::Color32::from_rgb(70, 150, 240),
-                        2.0_f32,
-                    )
-                } else if self.pdf_path.is_some() {
-                    (
-                        ui.visuals().faint_bg_color,
-                        egui::Color32::from_rgb(80, 165, 100),
-                        1.5_f32,
-                    )
-                } else {
-                    (
-                        ui.visuals().faint_bg_color,
-                        ui.visuals().widgets.noninteractive.bg_stroke.color,
-                        1.0_f32,
-                    )
-                };
-
-                let mut clear_clicked = false;
-                let frame_resp = egui::Frame::new()
-                    .fill(bg_color)
-                    .stroke(egui::Stroke::new(stroke_width, stroke_color))
-                    .corner_radius(6.0)
-                    .inner_margin(egui::Margin::symmetric(12, 14))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.set_min_height(44.0);
-                        ui.vertical_centered(|ui| {
-                            if hovering_file {
-                                ui.strong("Drop PDF here...");
-                            } else if let Some(path) = &self.pdf_path {
-                                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                                ui.strong(format!("PDF: {name}"));
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    ui.small("Click box to replace, or:");
-                                    if ui
-                                        .add_enabled(drop_enabled, egui::Button::new("Clear").small())
-                                        .clicked()
-                                    {
-                                        clear_clicked = true;
-                                    }
-                                });
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .pb_3()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(if self.show_settings {
+                                "DamFax — Settings"
                             } else {
-                                ui.strong("Drop a PDF here");
-                                ui.small("or click to browse");
-                            }
-                        });
-                    });
-
-                if clear_clicked {
-                    self.pdf_path = None;
-                } else if drop_enabled {
-                    let interact = frame_resp.response.interact(egui::Sense::click());
-                    if interact.hovered() {
-                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if interact.clicked() {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("PDF", &["pdf"])
-                            .pick_file()
-                        {
-                            self.pdf_path = Some(path);
-                        }
-                    }
-                }
-
-                ui.add_space(10.0);
-                let can_send = self.config.is_some()
-                    && !self.sending
-                    && !self.fax_number.trim().is_empty()
-                    && self.pdf_path.is_some();
-
-                ui.horizontal(|ui| {
-                    let btn_label = if self.sending {
-                        "Uploading..."
-                    } else {
-                        "Send Fax"
-                    };
-                    if ui.add_enabled(can_send, egui::Button::new(btn_label)).clicked() {
-                        let cfg = self.config.clone().unwrap();
-                        let number = self.fax_number.clone();
-                        let path = self.pdf_path.clone().unwrap();
-                        let (tx, rx) = mpsc::channel();
-
-                        self.sending = true;
-                        self.status = "Uploading PDF...".into();
-                        self.status_is_error = false;
-                        self.rx = Some(rx);
-
-                        let ctx_clone = ctx.clone();
-                        thread::spawn(move || {
-                            let res = upload_fax(&cfg, &number, &path);
-                            let _ = tx.send(WorkerEvent::UploadDone(res));
-                            ctx_clone.request_repaint();
-                        });
-                    }
-                    if self.pending_count > 0 {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(70, 150, 240),
-                            format!(
-                                "{} fax{} in queue",
-                                self.pending_count,
-                                if self.pending_count == 1 { "" } else { "es" }
-                            ),
-                        );
-                    }
-                });
-
-                ui.add_space(8.0);
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.strong("Recent Faxes");
-                });
-                ui.add_space(4.0);
-
-                let mut cancel_id: Option<String> = None;
-                egui::ScrollArea::vertical()
-                    .max_height(155.0)
-                    .show(ui, |ui| {
-                        if self.history.is_empty() {
-                            ui.small("No recent faxes yet.");
+                                "DamFax"
+                            }),
+                    )
+                    .when(!self.show_settings && self.config.is_some(), |el| {
+                        let (dot_color, text) = if self.ws_connected {
+                            (rgb(0x22c55e), "Live")
                         } else {
-                            for job in &self.history {
-                                ui.horizontal(|ui| {
-                                    ui.small(format_timestamp(&job.created_at));
-                                    ui.strong(&job.number);
-                                    let (badge_color, badge_text) = match job.status.as_str() {
-                                        "success" => (egui::Color32::from_rgb(70, 175, 95), "Sent"),
-                                        "failed" => (egui::Color32::from_rgb(200, 60, 60), "Failed"),
-                                        "cancelled" => (egui::Color32::from_rgb(150, 150, 150), "Cancelled"),
-                                        "sending" => (egui::Color32::from_rgb(70, 150, 240), "Sending"),
-                                        _ => (egui::Color32::from_rgb(210, 150, 50), "Queued"),
-                                    };
-                                    ui.colored_label(badge_color, badge_text);
-                                    ui.small(&job.detail);
-                                    if job.status == "queued" {
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui.small_button("Cancel").clicked() {
-                                                    cancel_id = Some(job.id.clone());
-                                                }
-                                            },
-                                        );
-                                    }
-                                });
-                            }
-                        }
-                    });
+                            (rgb(0xeab308), "Reconnecting...")
+                        };
+                        el.child(
+                            div()
+                                .text_xs()
+                                .px_2()
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(theme.secondary)
+                                .text_color(dot_color)
+                                .child(format!("● {text}")),
+                        )
+                    }),
+            )
+            .child(
+                Button::new("toggle-settings")
+                    .small()
+                    .ghost()
+                    .disabled(!can_toggle)
+                    .label(if self.show_settings { "Back" } else { "Settings" })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_settings = !this.show_settings;
+                        cx.notify();
+                    })),
+            );
 
-                if let Some(id) = cancel_id {
-                    if let Some(cfg) = self.config.clone() {
-                        let (tx, rx) = mpsc::channel();
-                        self.rx = Some(rx);
-                        let ctx_clone = ctx.clone();
-                        thread::spawn(move || {
-                            let res = cancel_fax(&cfg, &id);
-                            let _ = tx.send(WorkerEvent::CancelDone(res));
-                            ctx_clone.request_repaint();
-                        });
-                    }
-                }
-            }
+        let body: AnyElement = if self.show_settings {
+            let save_dest = self
+                .config_path
+                .clone()
+                .or_else(|| ClientConfig::default_save_path().ok())
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
 
-            ui.add_space(8.0);
-            ui.separator();
-            let color = if self.status_is_error {
-                egui::Color32::from_rgb(200, 60, 60)
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .flex_1()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Server URL"))
+                        .child(Input::new(&self.server_url_input)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("API Token"))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(div().flex_1().child(Input::new(&self.api_token_input)))
+                                .child(
+                                    Button::new("toggle-token")
+                                        .small()
+                                        .ghost()
+                                        .label(if self.show_token { "Hide" } else { "Show" })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.show_token = !this.show_token;
+                                            let masked = !this.show_token;
+                                            this.api_token_input.update(cx, |input, cx| {
+                                                input.set_masked(masked, window, cx);
+                                            });
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("Config file: {save_dest}")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .pt_2()
+                        .child(
+                            Button::new("save-settings")
+                                .primary()
+                                .disabled(self.testing_connection)
+                                .label("Save Settings")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.save_settings(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("test-connection")
+                                .disabled(self.testing_connection)
+                                .label(if self.testing_connection {
+                                    "Testing..."
+                                } else {
+                                    "Test Connection"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.run_connection_test(cx);
+                                })),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            let fax_num_nonempty = !self.fax_number_input.read(cx).value().trim().is_empty();
+            let can_send = self.config.is_some()
+                && !self.sending
+                && fax_num_nonempty
+                && self.pdf_path.is_some();
+
+            let has_pdf = self.pdf_path.is_some();
+            let pdf_name = self
+                .pdf_path
+                .as_ref()
+                .map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_string());
+
+            let drop_zone = div()
+                .id("pdf-drop-zone")
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_1()
+                .w_full()
+                .min_h(px(84.0))
+                .px_4()
+                .py_3()
+                .rounded_lg()
+                .border_2()
+                .border_dashed()
+                .border_color(if has_pdf {
+                    rgb(0x22c55e).into()
+                } else {
+                    theme.border
+                })
+                .bg(theme.secondary)
+                .cursor_pointer()
+                .drag_over::<ExternalPaths>(move |style, _, _, cx| {
+                    style
+                        .border_color(cx.theme().primary)
+                        .bg(cx.theme().primary.opacity(0.12))
+                })
+                .on_drop(cx.listener(Self::handle_drop))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.pick_pdf(cx);
+                }))
+                .child(match pdf_name {
+                    Some(name) => div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("PDF: {name}")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Click to replace or"),
+                                )
+                                .child(
+                                    Button::new("clear-pdf")
+                                        .xsmall()
+                                        .ghost()
+                                        .disabled(self.sending)
+                                        .label("Clear")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pdf_path = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .into_any_element(),
+                    None => div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("Drop a PDF here"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("or click to browse"),
+                        )
+                        .into_any_element(),
+                });
+
+            let history_rows = div()
+                .id("history-list")
+                .flex()
+                .flex_col()
+                .gap_1()
+                .flex_1()
+                .overflow_y_scroll()
+                .children(if self.history.is_empty() {
+                    vec![div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .py_2()
+                        .child("No recent faxes yet.")
+                        .into_any_element()]
+                } else {
+                    self.history
+                        .iter()
+                        .map(|job| {
+                            let (badge_color, badge_text) = match job.status.as_str() {
+                                "success" => (rgb(0x22c55e), "Sent"),
+                                "failed" => (rgb(0xef4444), "Failed"),
+                                "cancelled" => (rgb(0x9ca3af), "Cancelled"),
+                                "sending" => (rgb(0x3b82f6), "Sending"),
+                                _ => (rgb(0xeab308), "Queued"),
+                            };
+                            let job_id = job.id.clone();
+                            let is_queued = job.status == "queued";
+
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .px_2()
+                                .py(px(6.0))
+                                .rounded_md()
+                                .bg(theme.secondary)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(format_timestamp(&job.created_at)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .child(job.number.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(badge_color)
+                                                .child(badge_text),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(job.detail.clone()),
+                                        ),
+                                )
+                                .when(is_queued, |row| {
+                                    let btn_id = SharedString::from(format!("cancel-{job_id}"));
+                                    row.child(
+                                        Button::new(btn_id)
+                                            .xsmall()
+                                            .danger()
+                                            .label("Cancel")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.cancel_job(job_id.clone(), cx);
+                                            })),
+                                    )
+                                })
+                                .into_any_element()
+                        })
+                        .collect()
+                });
+
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("Fax Number"),
+                        )
+                        .child(Input::new(&self.fax_number_input)),
+                )
+                .child(drop_zone)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            Button::new("send-fax")
+                                .primary()
+                                .disabled(!can_send)
+                                .label(if self.sending {
+                                    "Uploading..."
+                                } else {
+                                    "Send Fax"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.send_fax(cx);
+                                })),
+                        )
+                        .when(self.pending_count > 0, |el| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0x3b82f6))
+                                    .child(format!(
+                                        "{} fax{} in queue",
+                                        self.pending_count,
+                                        if self.pending_count == 1 { "" } else { "es" }
+                                    )),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .flex_1()
+                        .min_h_0()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Recent Faxes"),
+                        )
+                        .child(history_rows),
+                )
+                .into_any_element()
+        };
+
+        let footer = div()
+            .pt_2()
+            .border_t_1()
+            .border_color(theme.border)
+            .text_xs()
+            .text_color(if self.status_is_error {
+                rgb(0xef4444).into()
             } else {
-                ui.visuals().text_color()
-            };
-            ui.colored_label(color, &self.status);
-        });
+                theme.muted_foreground
+            })
+            .child(self.status.clone());
+
+        let _ = window;
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .p_4()
+            .gap_3()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .child(header)
+            .child(body)
+            .child(footer)
     }
 }
 
@@ -681,22 +929,33 @@ fn test_connection(server_url: &str) -> Result<String, String> {
     }
 }
 
-fn main() -> eframe::Result {
+fn main() {
     let _telemetry = telemetry::init_telemetry("damfax-client");
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([540.0, 460.0]),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "DamFax — ByteBeaver",
-        options,
-        Box::new(|cc| Ok(Box::new(DamFaxApp::new(cc.egui_ctx.clone())))),
-    )
+
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(|cx| {
+            gpui_kit::init(cx);
+            let bounds = Bounds::centered(None, size(px(580.0), px(520.0)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("DamFax — ByteBeaver".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            cx.open_window(options, |window, cx| {
+                let view = cx.new(|cx| DamFaxApp::new(window, cx));
+                cx.new(|cx| Root::new(view, window, cx))
+            })
+            .detach();
+        });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{to_ws_url, ClientConfig};
     use proptest::prelude::*;
 
     proptest! {
