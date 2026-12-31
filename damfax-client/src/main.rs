@@ -25,6 +25,24 @@ use std::{
 };
 use tungstenite::{client::IntoClientRequest, Message};
 
+const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+const BYTEBEAVER_WORDMARK_SVG: &[u8] = include_bytes!("../assets/bytebeaver-wordmark.svg");
+
+struct DamFaxAssets;
+
+impl AssetSource for DamFaxAssets {
+    fn load(&self, path: &str) -> Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        if path == "bytebeaver-wordmark.svg" {
+            return Ok(Some(std::borrow::Cow::Borrowed(BYTEBEAVER_WORDMARK_SVG)));
+        }
+        gpui_kit::assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        gpui_kit::assets::Assets.list(path)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct FaxJob {
     id: String,
@@ -453,6 +471,12 @@ impl Render for DamFaxApp {
                                 "DamFax"
                             }),
                     )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(APP_VERSION),
+                    )
                     .when(!self.show_settings && self.config.is_some(), |el| {
                         let (dot_color, text) = if self.ws_connected {
                             (rgb(0x22c55e), "Live")
@@ -830,16 +854,41 @@ impl Render for DamFaxApp {
         };
 
         let footer = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
             .pt_2()
             .border_t_1()
             .border_color(theme.border)
-            .text_xs()
-            .text_color(if self.status_is_error {
-                rgb(0xef4444).into()
-            } else {
-                theme.muted_foreground
-            })
-            .child(self.status.clone());
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(if self.status_is_error {
+                        rgb(0xef4444).into()
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .child(self.status.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("Created by")
+                    .child(
+                        svg()
+                            .path("bytebeaver-wordmark.svg")
+                            .w(px(71.0))
+                            .h(px(16.0))
+                            .text_color(theme.foreground),
+                    ),
+            );
 
         let _ = window;
 
@@ -948,7 +997,7 @@ fn main() {
     let _telemetry = telemetry::init_telemetry("damfax-client");
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(DamFaxAssets)
         .run(|cx| {
             gpui_kit::init(cx);
             let bounds = Bounds::centered(None, size(px(580.0), px(520.0)), cx);

@@ -1511,7 +1511,7 @@ dependencies = [
 
 [[package]]
 name = "damfax-client"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "gpui-kit",
@@ -1532,7 +1532,7 @@ dependencies = [
 
 [[package]]
 name = "damfax-server"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "chrono",
