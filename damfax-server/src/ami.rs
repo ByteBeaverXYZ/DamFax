@@ -106,7 +106,7 @@ pub async fn handle_ami_block(
         }
 
         // Triggered by SendFAX() upon completion or failure
-        "FAXStatus" | "SendFAXStatus" => {
+        "FAXStatus" | "SendFAXStatus" | "SendFAX" => {
             let job_id = lookup_job_id(block, channel_to_job);
             let Some(job_id) = job_id else {
                 return;
@@ -129,7 +129,8 @@ pub async fn handle_ami_block(
                 .or_else(|| block.get("pagestransferred"))
                 .and_then(|s| s.parse::<u32>().ok());
 
-            let succeeded = status_str.eq_ignore_ascii_case("SUCCESS");
+            let succeeded = status_str.eq_ignore_ascii_case("SUCCESS")
+                || status_str.eq_ignore_ascii_case("OK");
 
             let mut tif_to_delete = None;
             jobs.update(&job_id, |job| {
@@ -260,6 +261,50 @@ mod tests {
         assert_eq!(job.status, JobState::Success);
         assert_eq!(job.pages, Some(3));
         assert_eq!(job.detail, "Delivered (3 pages)");
+    }
+
+    #[tokio::test]
+    async fn tracks_varset_then_sendfax_ok() {
+        let store = JobManager::new(None);
+        store
+            .insert(FaxJob {
+                id: "job-sendfax".into(),
+                number: "9055551234".into(),
+                created_at: now_iso8601(),
+                status: JobState::Queued,
+                detail: "Queued".into(),
+                pages: None,
+                tif_path: PathBuf::from("/tmp/nonexistent-damfax-sendfax.tif"),
+            })
+            .await;
+
+        let mut map = HashMap::new();
+
+        let varset = HashMap::from([
+            ("event".into(), "VarSet".into()),
+            ("variable".into(), "FAX_JOB_ID".into()),
+            ("value".into(), "job-sendfax".into()),
+            ("uniqueid".into(), "1700000.99".into()),
+            ("channel".into(), "PJSIP/trunk-00000001".into()),
+        ]);
+        handle_ami_block(&varset, &mut map, &store).await;
+        assert_eq!(
+            store.get("job-sendfax").await.unwrap().status,
+            JobState::Sending
+        );
+
+        let send_fax = HashMap::from([
+            ("event".into(), "SendFAX".into()),
+            ("uniqueid".into(), "1700000.99".into()),
+            ("status".into(), "OK".into()),
+            ("pagestransferred".into(), "1".into()),
+        ]);
+        handle_ami_block(&send_fax, &mut map, &store).await;
+
+        let job = store.get("job-sendfax").await.unwrap();
+        assert_eq!(job.status, JobState::Success);
+        assert_eq!(job.pages, Some(1));
+        assert_eq!(job.detail, "Delivered (1 page)");
     }
 
     #[tokio::test]
